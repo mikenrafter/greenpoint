@@ -3,17 +3,21 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 pub fn snapshot(
     root: &Path,
     extensions: &[OsString],
-    git_dir: &Path,
     log: Option<&Path>,
+    is_metadata: impl Fn(&Path) -> bool,
 ) -> io::Result<BTreeMap<PathBuf, SystemTime>> {
     let mut modified = BTreeMap::new();
     let mut directories = vec![root.to_owned()];
     while let Some(directory) = directories.pop() {
+        if is_metadata(&directory) {
+            continue;
+        }
         let Some(entries) = if_present(fs::read_dir(directory))? else {
             continue;
         };
@@ -23,7 +27,7 @@ pub fn snapshot(
             };
             let name = entry.file_name();
             let path = entry.path();
-            if name == ".git" || name == "target" || path == git_dir || log == Some(&path) {
+            if name == ".git" || name == "target" || is_metadata(&path) || log == Some(&path) {
                 continue;
             }
             let Some(metadata) = if_present(entry.metadata())? else {
@@ -44,6 +48,20 @@ pub fn snapshot(
     Ok(modified)
 }
 
+pub fn retry<T>(interval: Duration, mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let limit = Duration::from_secs(5);
+    let mut delay = interval.clamp(Duration::from_millis(100), limit);
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
+            Err(error) => eprintln!("greenpoint: {error}"),
+        }
+        thread::sleep(delay);
+        delay = delay.saturating_mul(2).min(limit);
+    }
+}
+
 fn if_present<T>(entry: io::Result<T>) -> io::Result<Option<T>> {
     match entry {
         Ok(entry) => Ok(Some(entry)),
@@ -56,7 +74,7 @@ fn if_present<T>(entry: io::Result<T>) -> io::Result<Option<T>> {
 mod tests {
     use super::*;
     use std::fs::{File, FileTimes};
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     // why: comparison must detect every eligible path and ignore generated output.
     // catches: looking only at the first watched file, or missing creates and deletes.
@@ -87,11 +105,11 @@ mod tests {
             File::create(path)?.set_times(FileTimes::new().set_modified(time))?;
         }
         let extensions = ["rs".into(), "toml".into()];
-        let before = snapshot(&root, &extensions, &git, Some(&log))?;
+        let before = snapshot(&root, &extensions, Some(&log), |path| path == git)?;
         File::open(&second)?.set_times(FileTimes::new().set_modified(later))?;
         fs::remove_file(&removed)?;
         File::create(&added)?.set_times(FileTimes::new().set_modified(later))?;
-        let after = snapshot(&root, &extensions, &git, Some(&log))?;
+        let after = snapshot(&root, &extensions, Some(&log), |path| path == git)?;
         assert_eq!(
             before,
             BTreeMap::from([

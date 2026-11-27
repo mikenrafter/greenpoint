@@ -8,6 +8,7 @@ use std::env;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::path::Path;
 use std::process::{ExitCode, Stdio};
 use std::thread;
 
@@ -32,36 +33,49 @@ fn execute() -> Result<Outcome, Box<dyn Error>> {
         return Ok(Outcome::Pass);
     };
     let repository = Repository::open(&options.paths)?;
+    let state_directory = repository.state_directory(options.slice.as_deref())?;
+    let log_path = options
+        .log
+        .as_ref()
+        .map(|path| repository.log_path(path))
+        .transpose()?;
     if options.quiet {
         options.command.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    let mut log = options
-        .log
+    let mut log = log_path
         .as_ref()
         .map(|path| OpenOptions::new().create(true).append(true).open(path))
         .transpose()?;
 
     let Some(watch) = options.watch.take() else {
-        let (outcome, checkpoint) = evaluate(&repository, &mut options, log.as_mut())?;
-        checkpoint?;
-        return Ok(outcome);
+        return Ok(evaluate(
+            &repository,
+            &state_directory,
+            &mut options,
+            log.as_mut(),
+        )?);
     };
     let root = fs::canonicalize(watch.directory)?;
     if !root.is_dir() {
         return Err(format!("watch path is not a directory: {}", root.display()).into());
     }
-    let git_dir = fs::canonicalize(&repository.git_dir)?;
-    let log_path = options.log.as_ref().map(fs::canonicalize).transpose()?;
-    let snapshot = || watch::snapshot(&root, &watch.extensions, &git_dir, log_path.as_deref());
-    let mut previous = snapshot()?;
-    loop {
-        let (_, checkpoint) = evaluate(&repository, &mut options, log.as_mut())?;
-        if let Err(error) = checkpoint {
-            eprintln!("greenpoint: {error}");
+    let snapshot = || {
+        let mut files = watch::snapshot(&root, &watch.extensions, log_path.as_deref(), |path| {
+            repository.is_metadata(path)
+        })?;
+        for ignored in repository.ignored_paths(files.keys())? {
+            files.remove(&ignored);
         }
+        Ok(files)
+    };
+    let mut previous = watch::retry(watch.interval, snapshot)?;
+    loop {
+        watch::retry(watch.interval, || {
+            evaluate(&repository, &state_directory, &mut options, log.as_mut())
+        })?;
         loop {
             thread::sleep(watch.interval);
-            let current = snapshot()?;
+            let current = watch::retry(watch.interval, snapshot)?;
             if current != previous {
                 previous = current;
                 break;
@@ -72,43 +86,48 @@ fn execute() -> Result<Outcome, Box<dyn Error>> {
 
 fn evaluate(
     repository: &Repository,
+    state_directory: &Path,
     options: &mut Options,
     log: Option<&mut File>,
-) -> io::Result<(Outcome, io::Result<()>)> {
-    let store = Store::lock(&repository.git_dir).map_err(|error| {
-        io::Error::new(error.kind(), format!("locking worktree state: {error}"))
-    })?;
-    let before = store.read()?;
+) -> io::Result<Outcome> {
+    let lock = || {
+        Store::lock(state_directory, options.lock_timeout)
+            .map_err(|error| io::Error::new(error.kind(), format!("locking slice state: {error}")))
+    };
+    lock()?.read()?;
     let status = options.command.status()?;
     let outcome = if status.success() {
         Outcome::Pass
     } else {
         Outcome::Fail
     };
+    let store = lock()?;
+    let before = store.read()?;
     let (next, action) = step(before, outcome);
     let checkpoint = if action == Action::Commit && !options.dry_run {
         repository.commit(&options.message)
     } else {
-        Ok(false)
-    };
-    let after = if checkpoint.is_ok() { next } else { before };
-    store.write(after)?;
-    let sha = if log.is_some() && matches!(checkpoint, Ok(true)) {
-        repository.head().map(Some)
-    } else {
         Ok(None)
     };
+    let after = if checkpoint.is_ok() { next } else { before };
+    if before != after {
+        store.write(after)?;
+    }
 
-    if let Some(log) = log {
+    let event = log.map(|log| {
         Event {
             before,
             after,
             outcome,
             action,
-            sha: sha.as_ref().ok().and_then(|sha| sha.as_deref()),
+            sha: checkpoint.as_ref().ok().and_then(|sha| sha.as_deref()),
             exit_code: status.code(),
         }
-        .append(log)?;
+        .append(log)
+    });
+    checkpoint?;
+    if let Some(event) = event {
+        event?;
     }
-    Ok((outcome, checkpoint.and(sha).map(|_| ())))
+    Ok(outcome)
 }

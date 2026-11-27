@@ -1,4 +1,5 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -7,6 +8,8 @@ pub const USAGE: &str = "\
 Usage: greenpoint <run|watch> [OPTIONS] -- CMD [ARGS...]
 
   --path PATH         Own this literal file or directory (repeatable)
+  --slice NAME        State and lock identity [hash of owned paths]
+  --lock-timeout-s S  Maximum wait for the slice lock [600]
   --message TEXT      Commit message [greenpoint: tests pass]
   --trailer 'K: V'    Append a Git trailer (repeatable)
   --log FILE          Append step records in JSON Lines format
@@ -27,6 +30,8 @@ pub struct Watch {
 pub struct Options {
     pub watch: Option<Watch>,
     pub paths: Vec<PathBuf>,
+    pub slice: Option<OsString>,
+    pub lock_timeout: Duration,
     pub message: String,
     pub log: Option<PathBuf>,
     pub dry_run: bool,
@@ -47,6 +52,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
     };
 
     let mut paths = Vec::new();
+    let mut slice = None;
+    let mut lock_timeout = Duration::from_secs(600);
     let mut message = String::from("greenpoint: tests pass");
     let mut trailers = Vec::new();
     let mut log = None;
@@ -63,6 +70,13 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
             Some("--") => break,
             Some("-h" | "--help") => return Ok(None),
             Some("--path") => paths.push(PathBuf::from(value()?)),
+            Some("--slice") => slice = Some(value()?),
+            Some("--lock-timeout-s") => {
+                let seconds = utf8(value()?, "--lock-timeout-s")?
+                    .parse::<u64>()
+                    .map_err(|_| "--lock-timeout-s must be a non-negative integer")?;
+                lock_timeout = Duration::from_secs(seconds);
+            }
             Some("--message") => message = utf8(value()?, "--message")?,
             Some("--trailer") => {
                 let trailer = utf8(value()?, "--trailer")?;
@@ -82,7 +96,13 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
                 let mode = watch.as_mut().ok_or("watch options require 'watch' mode")?;
                 match flag.to_str() {
                     Some("--watch") => mode.directory = PathBuf::from(value()?),
-                    Some("--ext") => mode.extensions.push(value()?),
+                    Some("--ext") => {
+                        let extension = value()?;
+                        let bytes = extension.as_bytes();
+                        mode.extensions.push(
+                            OsStr::from_bytes(bytes.strip_prefix(b".").unwrap_or(bytes)).to_owned(),
+                        );
+                    }
                     _ => {
                         let millis = utf8(value()?, "--interval-ms")?
                             .parse::<u64>()
@@ -109,6 +129,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
     Ok(Some(Options {
         watch,
         paths,
+        slice,
+        lock_timeout,
         message,
         log,
         dry_run,

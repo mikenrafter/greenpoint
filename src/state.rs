@@ -1,6 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -66,16 +68,32 @@ pub struct Store {
 }
 
 impl Store {
-    // CLAIM(serial-steps): each process holds the directory lock through read, Git, and write
-    // [busy_worktree test]. The state inode itself changes on every rename.
-    pub fn lock(git_dir: &Path) -> io::Result<Self> {
-        let directory = git_dir.join("greenpoint");
-        fs::create_dir_all(&directory)?;
-        let lock = File::open(&directory)?;
-        // ↳ CLAIM(serial-steps)
-        lock.try_lock()?;
+    // CLAIM(serial-steps): each process holds the slice's directory lock through
+    // the state transition, checkpoint and write [busy_slice, rereads_slice_after_concurrent_test].
+    // Lock the directory because an atomic state write replaces the state file.
+    pub fn lock(directory: &Path, timeout: Duration) -> io::Result<Self> {
+        fs::create_dir_all(directory)?;
+        let lock = File::open(directory)?;
+        let started = Instant::now();
+        loop {
+            // ↳ CLAIM(serial-steps)
+            match lock.try_lock().map_err(io::Error::from) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for slice lock",
+                        ));
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(Self {
-            directory,
+            directory: directory.to_owned(),
             _lock: lock,
         })
     }
