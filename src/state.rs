@@ -84,7 +84,7 @@ impl Store {
                     if remaining.is_zero() {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            "timed out waiting for slice lock",
+                            "timed out waiting for lock",
                         ));
                     }
                     thread::sleep(remaining.min(Duration::from_millis(50)));

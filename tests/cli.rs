@@ -123,15 +123,21 @@ fn commits_only_owned_changes() -> io::Result<()> {
     repo.seed(&[
         "owned/edit",
         "owned/remove",
+        "owned/staged",
         "absent",
         "other-staged",
         "other-dirty",
     ])?;
     repo.git(["rm", "--", "absent"])?;
-    repo.write("owned/.gitignore", "ignored\n")?;
+    repo.write("owned/.gitignore", "ignored\nforced\n")?;
     repo.write("owned/edit", "changed\n")?;
     repo.write("owned/new", "untracked\n")?;
     repo.write("owned/ignored", "ignored\n")?;
+    repo.write("owned/forced", "explicitly staged\n")?;
+    repo.git(["add", "-f", "--", "owned/forced"])?;
+    repo.write("owned/staged", "index-only edit\n")?;
+    repo.git(["add", "--", "owned/staged"])?;
+    repo.write("owned/staged", "original\n")?;
     repo.write("other-staged", "staged\n")?;
     repo.write("other-dirty", "dirty\n")?;
     repo.git(["rm", "--", "owned/remove"])?;
@@ -161,7 +167,7 @@ fn commits_only_owned_changes() -> io::Result<()> {
 
     assert_eq!(
         repo.git(["diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"])?,
-        "D\tabsent\nA\towned/.gitignore\nM\towned/edit\nA\towned/new\nD\towned/remove\n"
+        "D\tabsent\nA\towned/.gitignore\nM\towned/edit\nA\towned/forced\nA\towned/new\nD\towned/remove\n"
     );
     assert_eq!(
         repo.git(["diff", "--cached", "--name-only"])?,
@@ -205,14 +211,15 @@ fn failed_commit_retries_after_restart() -> io::Result<()> {
     fs::set_permissions(repo.0.join(hook), fs::Permissions::from_mode(0o755))?;
     let original_head = repo.git(["rev-parse", "HEAD"])?;
 
-    repo.run(OWNED, "exit 7", 1)?;
+    let flags = ["--allow-hooks", "--path", "owned", "--log", "events.jsonl"];
+    repo.run(&flags, "exit 7", 1)?;
     assert_eq!(repo.state()?, "failing\n");
-    repo.run(OWNED, "exit 0", 2)?;
+    repo.run(&flags, "exit 0", 2)?;
     assert_eq!(repo.state()?, "failing\n");
     assert_eq!(repo.git(["rev-parse", "HEAD"])?, original_head);
 
     fs::remove_file(repo.0.join(hook))?;
-    repo.run(OWNED, "exit 0", 0)?;
+    repo.run(&flags, "exit 0", 0)?;
     assert_eq!(repo.state()?, "passing\n");
     assert_eq!(repo.git(["show", "HEAD:owned/file"])?, "fix\n");
     assert_eq!(
@@ -445,7 +452,13 @@ fn reports_stray_hook_paths_and_retains_failing_state() -> io::Result<()> {
             repo.write(&hook, &format!("#!/bin/sh\n{command}\n"))?;
             fs::set_permissions(repo.0.join(hook), fs::Permissions::from_mode(0o755))?;
         }
-        let flags = ["--path", "mine", "--log", ".git/events.jsonl"];
+        let flags = [
+            "--allow-hooks",
+            "--path",
+            "mine",
+            "--log",
+            ".git/events.jsonl",
+        ];
         repo.run(&flags, "false", 1)?;
         let output = repo.run(&flags, "true", 2)?;
         let head = repo.git(["rev-parse", "HEAD"])?;
@@ -481,8 +494,9 @@ fn logs_own_commit_when_hook_advances_head() -> io::Result<()> {
         "#!/bin/sh\ngit -c core.hooksPath=/dev/null commit --allow-empty -qm intervening\n",
     )?;
     fs::set_permissions(repo.0.join(hook), fs::Permissions::from_mode(0o755))?;
-    repo.run(OWNED, "false", 1)?;
-    repo.run(OWNED, "true", 0)?;
+    let flags = ["--allow-hooks", "--path", "owned", "--log", "events.jsonl"];
+    repo.run(&flags, "false", 1)?;
+    repo.run(&flags, "true", 0)?;
     assert_eq!(
         repo.git(["log", "-2", "--format=%s"])?,
         "intervening\ngreenpoint: tests pass\n"
@@ -632,18 +646,27 @@ fn watch_matches_dotted_extension() -> io::Result<()> {
 #[test]
 fn watch_ignores_generated_files_and_its_own_writes() -> io::Result<()> {
     let repo = Repo::new()?;
-    repo.seed(&["visible"])?;
-    repo.write(".gitignore", "cache/\nvisible\n")?;
-    fs::create_dir(repo.0.join("cache"))?;
+    repo.seed(&["target/visible"])?;
+    repo.write(".gitignore", "cache/\ntarget/\n")?;
+    fs::create_dir_all(repo.0.join("cache/unreadable"))?;
+    fs::set_permissions(
+        repo.0.join("cache/unreadable"),
+        fs::Permissions::from_mode(0o000),
+    )?;
     let watch = start_watch(
         &repo,
         &["--dry-run", "--log", "events.jsonl"],
         "echo ran >> .git/runs; echo bytecode >> cache/out.pyc",
     )?;
-    wait_for_file(&repo, "events.jsonl", "\"state_after\":\"passing\"")?;
+    let ran = wait_for_file(&repo, "events.jsonl", "\"state_after\":\"passing\"");
+    fs::set_permissions(
+        repo.0.join("cache/unreadable"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    ran?;
     thread::sleep(Duration::from_millis(200));
     assert_eq!(repo.read(".git/runs")?, "ran\n");
-    repo.write("visible", "change\n")?;
+    repo.write("target/visible", "change\n")?;
     wait_for_file(&repo, ".git/runs", "ran\nran\n")?;
     drop(watch);
     Ok(())
@@ -659,7 +682,13 @@ fn watch_stops_on_unverified_commit() -> io::Result<()> {
     let hook = ".git/hooks/pre-commit";
     repo.write(hook, "#!/bin/sh\ngit add -- other\n")?;
     fs::set_permissions(repo.0.join(hook), fs::Permissions::from_mode(0o755))?;
-    let flags = ["--path", "owned", "--log", ".git/events.jsonl"];
+    let flags = [
+        "--allow-hooks",
+        "--path",
+        "owned",
+        "--log",
+        ".git/events.jsonl",
+    ];
     repo.run(&flags, "false", 1)?;
     let mut watch = start_watch(&repo, &flags, "true")?;
     wait_for_file(&repo, ".git/watch-errors", "failed verification")?;
@@ -677,5 +706,313 @@ fn watch_stops_on_unverified_commit() -> io::Result<()> {
     assert_eq!(exit.code(), Some(2));
     assert_eq!(repo.state()?, "failing\n");
     assert_eq!(repo.git(["show", "HEAD:other"])?, "theirs\n");
+    Ok(())
+}
+
+// why: hooks can modify both the pending tree and the published ref or index.
+// catches: invoking Git commit or leaving hooks enabled for update-ref and index writes.
+#[test]
+fn checkpoints_skip_hooks_by_default() -> io::Result<()> {
+    let repo = Repo::new()?;
+    repo.write("owned/file", "mine\n")?;
+    repo.write("other", "theirs\n")?;
+    for hook in [
+        "pre-commit",
+        "post-commit",
+        "post-index-change",
+        "reference-transaction",
+    ] {
+        let path = format!(".git/hooks/{hook}");
+        let command = if hook == "pre-commit" {
+            "git add -- other"
+        } else {
+            "true"
+        };
+        repo.write(
+            &path,
+            &format!("#!/bin/sh\necho {hook} >> .git/hooks-ran\n{command}\n"),
+        )?;
+        fs::set_permissions(repo.0.join(path), fs::Permissions::from_mode(0o755))?;
+    }
+    repo.run(OWNED, "false", 1)?;
+    repo.run(OWNED, "true", 0)?;
+    assert_eq!(
+        repo.git(["ls-tree", "-r", "--name-only", "HEAD"])?,
+        "owned/file\n"
+    );
+    assert_eq!(repo.git(["diff", "--cached", "--name-only"])?, "");
+    assert!(!repo.0.join(".git/hooks-ran").exists());
+    Ok(())
+}
+
+// why: detached worktrees and unborn branches both need a recorded checkpoint SHA.
+// catches: parsing a branch-shaped commit summary or requiring a parent.
+#[test]
+fn checkpoints_on_detached_and_unborn_heads() -> io::Result<()> {
+    for (checkout, history, flags) in [
+        ("--detach", "2\n", OWNED),
+        (
+            "--detach",
+            "2\n",
+            &["--allow-hooks", "--path", "owned", "--log", "events.jsonl"],
+        ),
+        ("--orphan", "1\n", OWNED),
+    ] {
+        let repo = Repo::new()?;
+        if checkout == "--orphan" {
+            repo.git(["checkout", checkout, "unborn"])?;
+            repo.write("other", "staged\n")?;
+            repo.git(["add", "--", "other"])?;
+        } else {
+            repo.git(["checkout", checkout, "HEAD"])?;
+        }
+        repo.write("owned/file", "checkpoint\n")?;
+        repo.run(flags, "false", 1)?;
+        repo.run(flags, "true", 0)?;
+        let sha = repo.git(["rev-parse", "HEAD"])?;
+        assert_eq!(repo.git(["rev-list", "--count", "HEAD"])?, history);
+        assert_eq!(
+            repo.git(["ls-tree", "-r", "--name-only", "HEAD"])?,
+            "owned/file\n"
+        );
+        assert_eq!(
+            repo.git(["diff", "--cached", "--name-only"])?,
+            if checkout == "--orphan" {
+                "other\n"
+            } else {
+                ""
+            },
+        );
+        assert!(
+            repo.read("events.jsonl")?
+                .contains(&format!(r#""sha":"{}""#, sha.trim()))
+        );
+    }
+    Ok(())
+}
+
+// why: a hook can unstage an existing edit or remove an intent-to-add entry.
+// catches: diffing only the staged changes still present after commit.
+#[test]
+fn reports_hook_unstaging_unowned_paths() -> io::Result<()> {
+    let repo = Repo::new()?;
+    repo.seed(&["tracked"])?;
+    repo.write("tracked", "staged\n")?;
+    repo.git(["add", "--", "tracked"])?;
+    repo.write("intent", "untracked\n")?;
+    repo.git(["add", "-N", "--", "intent"])?;
+    repo.write("empty", "")?;
+    repo.git(["add", "--", "empty"])?;
+    repo.write("empty", "unstaged content\n")?;
+    repo.write("owned/file", "checkpoint\n")?;
+    let hook = ".git/hooks/post-commit";
+    repo.write(
+        hook,
+        "#!/bin/sh\ngit reset -q HEAD -- tracked intent empty && git add -N -- empty\n",
+    )?;
+    fs::set_permissions(repo.0.join(hook), fs::Permissions::from_mode(0o755))?;
+    let flags = ["--allow-hooks", "--path", "owned"];
+    repo.run(&flags, "false", 1)?;
+    let output = repo.run(&flags, "true", 2)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("\"intent\"")
+            && stderr.contains("\"tracked\"")
+            && stderr.contains("\"empty\""),
+        "{stderr}"
+    );
+    assert_eq!(repo.state()?, "failing\n");
+    assert_eq!(repo.git(["show", "HEAD:owned/file"])?, "checkpoint\n");
+    Ok(())
+}
+
+// why: a gitlink is the superproject's ownership boundary, even with a populated checkout.
+// catches: accepting an existing submodule child and silently doing nothing.
+#[test]
+fn rejects_submodule_children_but_commits_the_gitlink() -> io::Result<()> {
+    let repo = Repo::new()?;
+    let submodule = Repo::new()?;
+    submodule.seed(&["inner"])?;
+    let origin = submodule
+        .0
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF-8 fixture path"))?;
+    repo.git([
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "--",
+        origin,
+        "sub",
+    ])?;
+    repo.git(["commit", "-qm", "submodule"])?;
+    let output = repo.run(&["--path", "sub/inner"], "touch ran", 2)?;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("submodule"));
+    assert!(!repo.0.join("ran").exists());
+
+    repo.git(["-C", "sub", "config", "user.name", "t"])?;
+    repo.git(["-C", "sub", "config", "user.email", "t@t"])?;
+    repo.write("sub/inner", "changed\n")?;
+    repo.git(["-C", "sub", "commit", "-qam", "new submodule commit"])?;
+    repo.run(&["--path", "sub"], "false", 1)?;
+    repo.run(&["--path", "sub"], "true", 0)?;
+    assert_eq!(
+        repo.git(["rev-parse", "HEAD:sub"])?,
+        repo.git(["-C", "sub", "rev-parse", "HEAD"])?
+    );
+    Ok(())
+}
+
+// why: the checkpoint must serialize ref and index writes across disjoint slices.
+// catches: locking only the individual slice or taking the worktree lock after reading HEAD.
+#[test]
+fn serializes_concurrent_checkpoints_in_one_worktree() -> io::Result<()> {
+    let repo = Repo::new()?;
+    repo.write("a", "first\n")?;
+    repo.write("b", "second\n")?;
+    repo.run(&["--path", "a"], "false", 1)?;
+    repo.run(&["--path", "b"], "false", 1)?;
+
+    let wrapper = r#"#!/bin/sh
+case " $* " in
+  *" read-tree "*|*" commit --no-quiet "*)
+    if [ "$FIRST" = yes ]; then
+      touch .git/in-checkpoint
+      timeout 4 sh -c 'until test -e .git/release-checkpoint; do sleep 0.02; done' || exit 1
+    fi ;;
+esac
+exec "$REAL_GIT" "$@"
+"#;
+    let make_command = install_git_wrapper(&repo, wrapper)?;
+    let start = |owned, first, test| {
+        make_command()
+            .env("FIRST", first)
+            .args([
+                "run",
+                "--path",
+                owned,
+                "--lock-timeout-s",
+                "3",
+                "--",
+                "sh",
+                "-c",
+                test,
+            ])
+            .spawn()
+            .map(WatchProcess)
+    };
+    let mut first = start("a", "yes", "true")?;
+    wait_for_file(&repo, ".git/in-checkpoint", "")?;
+    let mut second = start("b", "no", "touch .git/second-tested")?;
+    wait_for_file(&repo, ".git/second-tested", "")?;
+    thread::sleep(Duration::from_millis(250));
+    let before_release = second.0.try_wait()?;
+    repo.write(".git/release-checkpoint", "")?;
+    assert!(first.0.wait()?.success());
+    assert!(second.0.wait()?.success());
+    assert!(
+        before_release.is_none(),
+        "second checkpoint finished while the first held the lock"
+    );
+    assert_eq!(repo.git(["ls-tree", "-r", "--name-only", "HEAD^"])?, "a\n");
+    assert_eq!(
+        repo.git(["ls-tree", "-r", "--name-only", "HEAD"])?,
+        "a\nb\n"
+    );
+    assert_eq!(repo.git(["diff", "--cached", "--name-only"])?, "");
+    Ok(())
+}
+
+// why: a ref-only writer can advance HEAD even while the real index is locked.
+// catches: unconditionally publishing a checkpoint or changing the index before the ref update wins.
+#[test]
+fn preserves_index_when_head_moves_during_checkpoint() -> io::Result<()> {
+    let repo = Repo::new()?;
+    repo.write("owned/file", "checkpoint\n")?;
+    repo.write("other", "staged\n")?;
+    repo.git(["add", "--", "other"])?;
+    repo.run(OWNED, "false", 1)?;
+    let index = repo.git(["ls-files", "--stage"])?;
+    let make_command = install_git_wrapper(
+        &repo,
+        r#"#!/bin/sh
+case " $* " in
+  *" update-ref -m greenpoint checkpoint "*|*" commit --no-quiet "*)
+    tree=$("$REAL_GIT" rev-parse 'HEAD^{tree}') || exit 1
+    other=$("$REAL_GIT" commit-tree "$tree" -p HEAD -m intervening) || exit 1
+    "$REAL_GIT" update-ref HEAD "$other" || exit 1 ;;
+esac
+exec "$REAL_GIT" "$@"
+"#,
+    )?;
+    let output = make_command()
+        .args([
+            "run",
+            "--path",
+            "owned",
+            "--log",
+            "events.jsonl",
+            "--",
+            "true",
+        ])
+        .output()?;
+    assert_eq!(repo.git(["log", "-1", "--format=%s"])?, "intervening\n");
+    assert_eq!(repo.git(["ls-files", "--stage"])?, index);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("update-ref"));
+    assert_eq!(repo.state()?, "failing\n");
+    assert!(!repo.0.join(".git/index.lock").exists());
+    repo.run(OWNED, "true", 0)?;
+    assert_eq!(repo.git(["show", "HEAD:owned/file"])?, "checkpoint\n");
+    Ok(())
+}
+
+fn install_git_wrapper<'a>(
+    repo: &'a Repo,
+    wrapper: &str,
+) -> io::Result<impl Fn() -> Command + use<'a>> {
+    let git = Command::new("sh").args(["-c", "command -v git"]).output()?;
+    let git = std::str::from_utf8(&git.stdout)
+        .map_err(io::Error::other)?
+        .trim()
+        .to_owned();
+    repo.write(".git/bin/git", wrapper)?;
+    fs::set_permissions(
+        repo.0.join(".git/bin/git"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    let path = std::env::join_paths(std::iter::once(repo.0.join(".git/bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .map_err(io::Error::other)?;
+    Ok(move || {
+        let mut command = repo.command(env!("CARGO_BIN_EXE_greenpoint"));
+        command.env("PATH", &path).env("REAL_GIT", &git);
+        command
+    })
+}
+
+// why: the private index is seeded from HEAD, whose tracked files may be absent by design.
+// catches: mistaking an omitted sparse-checkout file for an owned deletion.
+#[test]
+fn preserves_owned_files_omitted_by_sparse_checkout() -> io::Result<()> {
+    let repo = Repo::new()?;
+    repo.seed(&["src/visible/edit", "src/hidden/keep", "other/file"])?;
+    repo.git(["sparse-checkout", "set", "src/visible"])?;
+    assert!(repo.0.join("src/visible/edit").is_file());
+    assert!(!repo.0.join("src/hidden/keep").exists());
+    repo.write("src/visible/edit", "changed\n")?;
+    repo.run(&["--path", "src"], "false", 1)?;
+    repo.run(&["--path", "src"], "true", 0)?;
+    assert_eq!(
+        repo.git(["diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"])?,
+        "M\tsrc/visible/edit\n"
+    );
+    assert_eq!(
+        repo.git(["ls-files", "-t"])?,
+        "S other/file\nS src/hidden/keep\nH src/visible/edit\n"
+    );
+    assert_eq!(repo.git(["status", "--short"])?, "");
     Ok(())
 }

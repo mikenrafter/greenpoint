@@ -9,11 +9,12 @@ Usage: greenpoint <run|watch> [OPTIONS] -- CMD [ARGS...]
 
   --path PATH         Own this literal file or directory (repeatable)
   --slice NAME        State and lock identity [hash of owned paths]
-  --lock-timeout-s S  Maximum wait for the slice lock [600]
+  --lock-timeout-s S  Maximum wait per lock [600]
   --message TEXT      Commit message [greenpoint: tests pass]
   --trailer 'K: V'    Append a Git trailer (repeatable)
   --log FILE          Append step records in JSON Lines format
   --quiet             Suppress the child command's stdout and stderr
+  --allow-hooks       Run Git commit hooks for checkpoints
   --dry-run           Record state and events without staging or committing
 
 Watch options:
@@ -35,6 +36,7 @@ pub struct Options {
     pub message: String,
     pub log: Option<PathBuf>,
     pub dry_run: bool,
+    pub allow_hooks: bool,
     pub quiet: bool,
     pub command: Command,
 }
@@ -58,6 +60,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
     let mut trailers = Vec::new();
     let mut log = None;
     let mut dry_run = false;
+    let mut allow_hooks = false;
     let mut quiet = false;
     loop {
         let flag = args.next().ok_or("expected '--' followed by a command")?;
@@ -91,6 +94,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
             }
             Some("--log") => log = Some(PathBuf::from(value()?)),
             Some("--dry-run") => dry_run = true,
+            Some("--allow-hooks") => allow_hooks = true,
             Some("--quiet") => quiet = true,
             Some("--watch" | "--ext" | "--interval-ms") => {
                 let mode = watch.as_mut().ok_or("watch options require 'watch' mode")?;
@@ -134,6 +138,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         message,
         log,
         dry_run,
+        allow_hooks,
         quiet,
         command,
     }))

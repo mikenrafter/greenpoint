@@ -11,11 +11,12 @@ pub fn snapshot(
     extensions: &[OsString],
     log: Option<&Path>,
     is_metadata: impl Fn(&Path) -> bool,
+    is_ignored: impl Fn(&Path) -> io::Result<bool>,
 ) -> io::Result<BTreeMap<PathBuf, SystemTime>> {
     let mut modified = BTreeMap::new();
     let mut directories = vec![root.to_owned()];
     while let Some(directory) = directories.pop() {
-        if is_metadata(&directory) {
+        if is_metadata(&directory) || is_ignored(&directory)? {
             continue;
         }
         let Some(entries) = if_present(fs::read_dir(directory))? else {
@@ -27,7 +28,7 @@ pub fn snapshot(
             };
             let name = entry.file_name();
             let path = entry.path();
-            if name == ".git" || name == "target" || is_metadata(&path) || log == Some(&path) {
+            if name == ".git" || is_metadata(&path) || log == Some(&path) {
                 continue;
             }
             let Some(metadata) = if_present(entry.metadata())? else {
@@ -35,17 +36,46 @@ pub fn snapshot(
             };
             if metadata.is_dir() {
                 directories.push(path);
-            } else if metadata.is_file()
-                && (extensions.is_empty()
-                    || extensions
-                        .iter()
-                        .any(|ext| path.extension() == Some(OsStr::new(ext))))
-            {
+            } else if metadata.is_file() && matches_extension(&path, extensions) {
                 modified.insert(path, metadata.modified()?);
             }
         }
     }
     Ok(modified)
+}
+
+pub fn record_tracked(
+    files: &mut BTreeMap<PathBuf, SystemTime>,
+    path: PathBuf,
+    root: &Path,
+    extensions: &[OsString],
+    log: Option<&Path>,
+) -> io::Result<()> {
+    if log == Some(&path) || !matches_extension(&path, extensions) {
+        return Ok(());
+    }
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .take_while(|parent| *parent != root)
+    {
+        if !if_present(fs::symlink_metadata(parent))?.is_some_and(|entry| entry.is_dir()) {
+            return Ok(());
+        }
+    }
+    if let Some(metadata) = if_present(fs::symlink_metadata(&path))?
+        && metadata.is_file()
+    {
+        files.insert(path, metadata.modified()?);
+    }
+    Ok(())
+}
+
+fn matches_extension(path: &Path, extensions: &[OsString]) -> bool {
+    extensions.is_empty()
+        || extensions
+            .iter()
+            .any(|ext| path.extension() == Some(OsStr::new(ext)))
 }
 
 pub fn retry<T>(interval: Duration, mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -84,9 +114,9 @@ mod tests {
         fs::create_dir(&root)?;
         let _cleanup = Cleanup(&root);
         let git = root.join(".git");
-        let target = root.join("target");
+        let cache = root.join("cache");
         let log = root.join("events.rs");
-        for directory in [&git, &target] {
+        for directory in [&git, &cache] {
             fs::create_dir(directory)?;
             File::create(directory.join("skip.rs"))?;
         }
@@ -105,11 +135,23 @@ mod tests {
             File::create(path)?.set_times(FileTimes::new().set_modified(time))?;
         }
         let extensions = ["rs".into(), "toml".into()];
-        let before = snapshot(&root, &extensions, Some(&log), |path| path == git)?;
+        let before = snapshot(
+            &root,
+            &extensions,
+            Some(&log),
+            |path| path == git,
+            |path| Ok(path == cache),
+        )?;
         File::open(&second)?.set_times(FileTimes::new().set_modified(later))?;
         fs::remove_file(&removed)?;
         File::create(&added)?.set_times(FileTimes::new().set_modified(later))?;
-        let after = snapshot(&root, &extensions, Some(&log), |path| path == git)?;
+        let after = snapshot(
+            &root,
+            &extensions,
+            Some(&log),
+            |path| path == git,
+            |path| Ok(path == cache),
+        )?;
         assert_eq!(
             before,
             BTreeMap::from([

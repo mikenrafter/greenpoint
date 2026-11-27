@@ -8,7 +8,7 @@ use std::env;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::thread;
 
@@ -60,11 +60,26 @@ fn execute() -> Result<Outcome, Box<dyn Error>> {
         return Err(format!("watch path is not a directory: {}", root.display()).into());
     }
     let snapshot = || {
-        let mut files = watch::snapshot(&root, &watch.extensions, log_path.as_deref(), |path| {
-            repository.is_metadata(path)
-        })?;
-        for ignored in repository.ignored_paths(files.keys())? {
+        let mut files = watch::snapshot(
+            &root,
+            &watch.extensions,
+            log_path.as_deref(),
+            |path| repository.is_metadata(path),
+            |path| repository.is_ignored_directory(path),
+        )?;
+        for ignored in repository.ignored_paths(files.keys().map(PathBuf::as_path))? {
             files.remove(&ignored);
+        }
+        for tracked in repository.ignored_tracked_paths(&root)? {
+            if !repository.is_metadata(&tracked) {
+                watch::record_tracked(
+                    &mut files,
+                    tracked,
+                    &root,
+                    &watch.extensions,
+                    log_path.as_deref(),
+                )?;
+            }
         }
         Ok(files)
     };
@@ -105,7 +120,7 @@ fn evaluate(
     let before = store.read()?;
     let (next, action) = step(before, outcome);
     let checkpoint = if action == Action::Commit && !options.dry_run {
-        repository.commit(&options.message)
+        repository.commit(&options.message, options.allow_hooks, options.lock_timeout)
     } else {
         Ok(None)
     };
