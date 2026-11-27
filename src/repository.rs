@@ -283,7 +283,15 @@ impl Repository {
         let index_lock = RemoveFile(lock_path);
         match fs::copy(&index, &index_lock.0) {
             Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            // A fresh repository has no index yet; Git rejects the empty lock file
+            // as an index, so write a valid empty one into it (the lock stays held).
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                checked(
+                    "read-tree",
+                    self.plumbing_index(&index_lock.0)
+                        .args(["read-tree", "--empty"]),
+                )?;
+            }
             Err(error) => return Err(error),
         }
         let before = self.unowned_index_entries(self.git())?;

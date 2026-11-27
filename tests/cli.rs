@@ -745,6 +745,28 @@ fn checkpoints_skip_hooks_by_default() -> io::Result<()> {
     Ok(())
 }
 
+// why: the first checkpoint in a brand-new repository runs before any `git add`, so
+// there is no `.git/index` to copy (review round 3, R3-1).
+// catches: preparing the scoped reset on the empty index.lock, which Git rejects as
+// "index file smaller than expected".
+#[test]
+fn first_checkpoint_without_an_index() -> io::Result<()> {
+    let repo = Repo::new()?;
+    repo.git(["checkout", "-q", "--orphan", "fresh"])?;
+    fs::remove_file(repo.0.join(".git/index"))?;
+    repo.write("owned/file", "checkpoint\n")?;
+    repo.run(OWNED, "false", 1)?;
+    repo.run(OWNED, "true", 0)?;
+    assert_eq!(repo.git(["rev-list", "--count", "HEAD"])?, "1\n");
+    assert_eq!(
+        repo.git(["ls-tree", "-r", "--name-only", "HEAD"])?,
+        "owned/file\n"
+    );
+    assert_eq!(repo.git(["diff", "--cached", "--name-only"])?, "");
+    assert!(!repo.0.join(".git/index.lock").exists());
+    Ok(())
+}
+
 // why: detached worktrees and unborn branches both need a recorded checkpoint SHA.
 // catches: parsing a branch-shaped commit summary or requiring a parent.
 #[test]
