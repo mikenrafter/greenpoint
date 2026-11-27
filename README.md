@@ -1,68 +1,135 @@
 # greenpoint
 
-Greenpoint runs a command and commits selected paths when the command starts passing after a failure.
+greenpoint runs a test command for a named slice of a Git repository and commits only the paths that slice owns when a failing slice starts passing.
 
-It is a trial tool for the green phase of a test slice. Each checkpoint records the passing change in Git while keeping edits from other slices out of the commit.
+> Early. Used in one person's agent workflow. Unix only; tested on Linux, not yet on macOS.
 
-## Build
+When several coding agents share a Git worktree, a normal `git commit` can sweep in another agent's staged files or unrelated edits. Waiting until the end of a run loses the moment a test first passed.
 
-On Linux with Nix, run this from the crate directory.
+greenpoint separates work into slices. A slice is a set of owned files or directories with its own state file and lock. When a failing slice passes, greenpoint writes a checkpoint: a Git commit built in a private index containing only changes inside those owned paths.
 
-```sh
-nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc -c cargo build --locked
-```
+By default, a checkpoint does not write to the worktree, changes Git's index only inside the owned paths, and moves only the current worktree's `HEAD`.
 
-Without Nix, run `cargo build --locked` with Rust 1.89 or later and a C linker. Git must be on PATH at runtime.
+## Install
 
-## Run a command
-
-Run Greenpoint from the Git worktree. Replace `greenpoint` with the path to the built binary if it is outside PATH.
+With Nix, run greenpoint directly or add `github:mikenrafter/greenpoint` as a flake input. The flake exports `packages.<system>.greenpoint` and `default` with `git` wrapped on `PATH`.
 
 ```sh
-greenpoint run --path src --log /tmp/slice-events.jsonl \
-  --trailer 'Test-Phase: green' -- cargo test
+nix run github:mikenrafter/greenpoint -- --help # run from GitHub
+nix run . -- --help                             # run from a local checkout
 ```
 
-Run the same command again after fixing a failing test. `--path` accepts repeatable literal files or directories below the repository root. Use absolute paths or paths relative to the caller's directory. A path must exist in the worktree, index, or HEAD, and resolve below the repository root, outside the Git directories. You can own a submodule gitlink by naming the submodule directory. Name a file inside a submodule from that submodule's worktree. `--message` defaults to `greenpoint: tests pass`. Repeat `--trailer 'K: V'` to append more trailer lines. Git uses its configured author.
-
-Checkpoints skip Git hooks by default. Git builds the commit in a private index, keeping other slices' staged changes separate. Skipping hooks also prevents a formatter hook that runs `git add -A` from adding paths outside the slice. Pass `--allow-hooks` to use Git's normal commit hooks. Greenpoint then checks the resulting commit and index. If a hook changed paths outside the slice, Greenpoint exits 2, keeps the slice Failing, and reports the commit ID and affected paths. Inspect the commit and index before you reset or amend.
-
-`run` exits 0 on a passing command, 1 on a failing command, and 2 on a Greenpoint error. `--quiet` suppresses the child command's output. `--dry-run` updates the state and optional event log without staging or committing and allows omitting `--path`.
-
-## Watch files
+Without Nix, build with Rust 1.89 or later and a C linker, with `git` on `PATH` at runtime:
 
 ```sh
-greenpoint watch --path src --watch . --ext rs --ext toml -- cargo test
+cargo install --locked --path . # installs greenpoint into ~/.cargo/bin
 ```
 
-`watch` runs the command once at startup, then on any matching file creation, modification, or deletion detected by comparing snapshots. It polls every 500 milliseconds by default. Set `--interval-ms` to change that. Use `--ext rs` or `--ext .rs` to filter by extension. With no filter, watch checks all regular files except the event log and files under `.git` or other Git metadata directories. Watch skips symlinks and untracked files matched by Git ignore rules. It prunes ignored directories and checks tracked files inside them separately. Add generated directories such as `target/` to `.gitignore` to exclude their untracked contents. Watch retries transient failures with backoff.
+## Usage
 
-## State and events
+Run greenpoint inside the Git worktree. This sets up a failing test and leaves another agent's staged edit and untracked file outside `src/parser`:
 
-| Before | Command passes | Command fails |
+```sh
+mkdir -p src/parser src/other
+printf '#!/bin/sh\nexit 1\n' > src/parser/parse.sh && chmod +x src/parser/parse.sh
+echo a > src/other/work.txt && git add -A && git commit -qm init
+echo b > src/other/work.txt && git add src/other/work.txt  # another agent's staged edit
+echo wip > src/other/wip.txt                               # another agent's untracked file
+```
+
+```sh
+# 1. Record a failing run for src/parser
+greenpoint run --path src/parser --log /tmp/events.jsonl \
+  --trailer 'Test-Phase: green' -- ./src/parser/parse.sh
+
+# 2. Make the test pass (sed -i 's/exit 1/exit 0/' src/parser/parse.sh) and run again
+greenpoint run --path src/parser --log /tmp/events.jsonl \
+  --trailer 'Test-Phase: green' -- ./src/parser/parse.sh
+```
+
+`git show --stat` and `git status --short` after step 2 show only `src/parser/parse.sh` in the commit, while the other agent's edits stay untouched:
+
+```text
+commit 6edea09a703721db948a906d93f730b579e39338 (HEAD -> main)
+Author: Demo <demo@example.com>
+Date:   Fri Nov 27 10:59:41 2026 +0000
+
+    greenpoint: tests pass
+
+    Test-Phase: green
+
+ src/parser/parse.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+```
+
+```text
+M  src/other/work.txt
+?? src/other/wip.txt
+```
+
+`run` exits 0 on pass, 1 on fail, and 2 on a greenpoint error. Use `--quiet` to hide child output, `--message TEXT` to change the default commit message (`greenpoint: tests pass`), and repeatable `--trailer 'K: V'` for Git trailers. `--dry-run` updates state and the event log without staging or committing and allows omitting `--path`. Git uses its configured author.
+
+To re-run on file changes, use `watch`:
+
+```sh
+greenpoint watch --path src/parser --watch src/parser --ext sh --interval-ms 200 \
+  -- ./src/parser/parse.sh
+```
+
+`watch` runs once at startup, then polls every 500 ms (`--interval-ms`) for creations, edits, and deletions under `--watch DIR` (default `.`). Filter with repeatable `--ext rs` or `--ext .rs`. Watch skips symlinks, the event log, Git metadata, and untracked `.gitignore` matches; it prunes ignored directories and checks tracked files inside them separately. Put generated directories such as `target/` in `.gitignore` so builds do not retrigger the command. When a run or a scan fails for a transient reason, `watch` retries with backoff up to 5 seconds.
+
+## How checkpoints work
+
+Each slice is in one of three states. A run moves it like this; the event log's `action` field is in brackets.
+
+| State before | Command passes | Command fails |
 | --- | --- | --- |
-| Unknown | Passing, establish a baseline | Failing, log transition |
-| Passing | Passing | Failing, log transition |
-| Failing | Passing, commit owned changes | Failing |
+| Unknown | Passing (`none`) | Failing (`log`) |
+| Passing | Passing (`none`) | Failing (`log`) |
+| Failing | Passing, with a checkpoint (`commit`) | Failing (`none`) |
 
-Each slice stores its state and lock in a directory under `$(git rev-parse --git-dir)/greenpoint/`. The default slice is identified by the sorted, normalized owned paths. Use `--slice NAME` for an explicit identity and pass the same name throughout a test slice. A missing or corrupt slice state starts as Unknown.
+State and locks live under `$(git rev-parse --git-dir)/greenpoint/`. By default, a slice is identified by a hash of its sorted, normalized owned paths; pass `--slice NAME` for an explicit name and reuse it across runs. Missing or corrupt state starts as Unknown. A clean scope or `--dry-run` moves to Passing without committing, and logs `commit` with `"sha":null`.
 
-Commands run outside the lock. Greenpoint acquires it again and reads the latest slice state before applying the result. A separate worktree lock serializes checkpoints across slices. Set `--lock-timeout-s` to bound the wait for each lock (600 seconds by default). Use 0 to try once.
+Commands run unlocked. Before applying a result, greenpoint locks the slice and re-reads state; a worktree lock serializes checkpoints across slices. `--lock-timeout-s` bounds each wait (default 600 seconds; 0 tries once). Git's own `index.lock` is not waited for: if another Git command holds it, the checkpoint fails and the slice stays Failing.
 
-A clean scope or a dry run moves to Passing without a commit. On a default checkpoint, the commit replaces staged entries within the owned paths.
+`--path` accepts repeatable literal files or directories below the repository root, absolute or relative to the caller's directory. Each path must exist in the worktree, index, or `HEAD`, sit outside Git metadata, and not descend through a symlink or into a submodule. Own a submodule gitlink by naming its directory, or own files inside a submodule from that submodule's worktree. A default checkpoint replaces staged entries within the owned paths.
 
-`--log FILE` appends one JSON line for every step. Place the log outside all owned paths. Its fields are `time` (RFC 3339 UTC), `state_before`, `state_after`, `outcome`, `action`, `sha`, and `exit_code`. The action records the transition's intent. A skipped, rejected, or unverified commit has a null SHA. A command terminated by a signal has a null exit code.
+Checkpoints skip Git hooks by default because a hook, such as a formatter running `git add -A`, can stage or unstage files outside the slice. Pass `--allow-hooks` to run Git's commit hooks; greenpoint then checks that the commit and the index changed only inside the owned paths. If either changed outside them, greenpoint exits 2, keeps the slice Failing, and prints the commit ID and the paths so you can reset or amend. It does not check worktree files a hook edits without staging. The commit stays in history. The next passing run finds nothing left to commit and moves the slice to Passing, so deal with the commit first. `watch` stops on this error.
+
+Pass `--log FILE` outside owned paths to append one JSON Lines record per step (`time` in RFC 3339 UTC, `state_before`, `state_after`, `outcome`, `action`, `sha`, `exit_code`). Skipped, rejected, or unverified commits log `"sha":null`; signal-terminated commands log `"exit_code":null`.
+
+```json
+{"time":"2026-11-27T10:59:41Z","state_before":"unknown","state_after":"failing","outcome":"fail","action":"log","sha":null,"exit_code":1}
+{"time":"2026-11-27T10:59:41Z","state_before":"failing","state_after":"passing","outcome":"pass","action":"commit","sha":"6edea09a703721db948a906d93f730b579e39338","exit_code":0}
+```
 
 ## Limits
 
-Give each agent exclusive ownership of its paths. A checkpoint includes the current worktree content in those paths, including any edits another process is still making.
+Each agent needs exclusive ownership of its paths. A checkpoint commits the current worktree contents of owned paths, including in-progress edits from another process.
 
-A crash after Greenpoint advances `HEAD` can leave the index, slice state, or event log out of date. A crash while Git's index is locked can leave `index.lock` behind. Add `--trailer 'Test-Phase: green'` so a ledger can recover the commit from Git history.
+If greenpoint is killed after it moves `HEAD` but before it installs the new index, it leaves Git's `index.lock` behind and the index still holds the owned paths' old entries. Confirm no Git process is running, remove the lock, and run `git reset -q -- <owned paths>`. If it is killed after that, the slice state can stay Failing; the next passing run finds nothing to commit and moves to Passing. The event log can miss that checkpoint, so pass `--trailer 'Test-Phase: green'` and list checkpoints with `git log --grep='^Test-Phase: green$'`.
+
+## For agents and contributors
+
+The crate has no third-party Rust dependencies and uses `flake.nix` for Nix builds and checks. `CLAIM(name)` comments name a guarantee and the tests that prove it.
+
+```sh
+cargo test --locked # 4 unit tests, 27 CLI tests
+```
+
+| Path | Role |
+| --- | --- |
+| `src/cli.rs` | Argument parsing and usage |
+| `src/state.rs` | State machine and slice lock |
+| `src/repository.rs` | Path checks, commits, hook verification |
+| `src/watch.rs` | Polling loop and snapshots |
+| `src/event.rs` | JSON Lines event writer |
+| `tests/cli.rs` | CLI integration tests |
 
 ## Credits
 
-The idea comes from [savepoint](https://github.com/NamtaoProductions/savepoint) by Namtao Productions.
+Inspired by [savepoint](https://github.com/NamtaoProductions/savepoint) by Namtao Productions. greenpoint is a separate tool, not a fork.
 
 ## License
 
-MIT. See the [repository license](LICENSE).
+MIT; see [LICENSE](LICENSE).

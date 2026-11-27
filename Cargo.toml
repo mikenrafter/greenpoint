@@ -3,6 +3,10 @@ name = "greenpoint"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+description = "Commit only a test slice's own paths when it turns green"
+license = "MIT"
+repository = "https://github.com/mikenrafter/greenpoint"
+readme = "README.md"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
