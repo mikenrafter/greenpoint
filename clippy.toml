@@ -1,0 +1,6 @@
+# Non-test code may not unwrap, expect, panic or index (Cargo.toml [lints.clippy]).
+# Tests may: a failing unwrap in a test is a test failure, which is what we want.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

@@ -1,0 +1,21 @@
+[package]
+name = "greenpoint"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+as_conversions = "deny"
+exit = "deny"
+
+[lints.rust]
+unsafe_code = "forbid"
